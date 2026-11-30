@@ -689,3 +689,49 @@ both in `src/CMakeLists.txt` (`EMBED_FILES`) and in `platformio.ini`
 **Still to do on the board**: microphone (needs soldering), offset_db of the real
 microphone, button and LED for calibration, saving the calibrated model to flash, and the
 real-time loop that joins `mic_test` and `device_test`.
+
+## Week 6c: microphone on the board, 20 Hz high-pass (2026-11-30)
+
+**Microphone works** (pins soldered, wired as in week 6a). The INMP441 sends in the left
+slot; the right slot is exactly 0, as it should be with L/R on GND. First recordings
+(`data/recordings/room_first.wav`, `room_second.wav`, not committed): mean log-mel level
+−34.8 dB, almost the training level (−34.6 dB), no I2S overflow, no drops on the board.
+
+**Problem: slow air-pressure changes.** Most of the energy of the recordings was below
+20 Hz (strongest at 0.5-2 Hz), in bursts up to full scale, while the sound above 60 Hz
+stayed steady at about −48 dBFS. This is air blowing on the microphone port (here the
+laptop's fan outlet), like wind noise on a phone. It raised the lowest mel band to −13 dB
+(MIMII: −22 dB). MIMII recordings do not have it.
+
+**Fix: 2nd-order Butterworth high-pass at 20 Hz** (`audio_config.HPF_HZ`), on microphone
+audio only, before the log-mel. Integer arithmetic (Q30 coefficients, 64-bit sums, state
+with 12 extra bits, numerator exactly (1, −2, 1) so 0 Hz is removed exactly), so C and
+Python give the same samples. `src/highpass.py` (Python, the reference) and
+`firmware/lib/zt_hpf/zt_hpf.h` (C, header only, 16 bytes per filter, works from C and C++).
+
+| check (`python src/highpass.py`) | result |
+|---|---|
+| gain | −52 dB at 1 Hz, −12 dB at 10 Hz, −3 dB at 20 Hz, −0.7 dB at 31 Hz, −0.1 dB at 46 Hz |
+| integer vs float64 (scipy) | largest difference 1 step of 16 bits, rms 0.23 |
+| C header constants vs Python | same |
+| effect on MIMII fans (12 normal clips) | band 0 −0.32 dB, band 1 −0.03 dB, bands 2-63 < 0.01 dB |
+| board vs Python (`python src/highpass.py --board`) | same checksum (16,000 samples incl. clamping) |
+
+`firmware/mic_test` version 2 filters the audio before sending it, as the final device will
+before the log-mel; the `L` line keeps the levels before the filter and adds `rms_out`.
+`mic_record.py --check X.wav --highpass` filters an older recording in Python.
+
+With the filter (`room_hp.wav`, microphone near the laptop's fan outlet): the energy below
+20 Hz fell from bursts near full scale to about 200 (of 32768), well under the fan sound
+(about 900), and the spike in the lowest mel band is gone. The fan was much louder here
+(offset_db −18 dB, peak −1.4 dBFS: close to clipping). Very fast pressure bursts still pass
+the filter (their fast part is above 20 Hz): the microphone should sit beside the outlet,
+not in the air stream.
+
+**USB link: damaged lines.** From 0.1% up to 11% of the audio lost in different recordings.
+The raw bytes show a pattern, not random errors: the bytes of about one line are replaced
+by one short piece of a line repeated many times, mostly right after the port is opened,
+sometimes in the middle. The checksum catches every one (the recording gets silence there).
+A larger Windows receive buffer did not help clearly. Probably the USB-UART chip or its
+driver; not checked yet whether the board's other USB port (the ESP32-S3's own USB) is
+cleaner. It does not matter for the final device, which processes the audio on the board.

@@ -4,7 +4,9 @@ The board sends text lines (see firmware/mic_test/src/main.c):
   "L ..."                          once per second, the level of both I2S slots
   "A <seq> <checksum> <base64>"    256 samples (16 ms) of 16-bit audio
 This script shows the levels, saves the audio as a wav file, and compares its level with
-the MIMII data the model was trained on. The difference is offset_db, the one number the
+the MIMII data the model was trained on. Since mic_test version 2 the audio is already
+high-pass filtered on the board (src/highpass.py), as the final device will feed it to
+the log-mel. The difference is offset_db, the one number the
 firmware needs to move the microphone's level to the training level.
 
 Usage:
@@ -184,11 +186,19 @@ def main():
     ap.add_argument("--seconds", type=float, default=10)
     ap.add_argument("--name", default="test", help="saved as data/recordings/<name>.wav")
     ap.add_argument("--check", help="report for an existing 16 kHz wav instead of recording")
+    ap.add_argument("--highpass", action="store_true",
+                    help="with --check: apply the 20 Hz high-pass first (for recordings made "
+                         "with mic_test version 1, which sent the audio unfiltered)")
     args = ap.parse_args()
 
     if args.check:
         y = load_wav(args.check)
-        report(np.round(y * 32768).clip(-32768, 32767).astype(np.int16), Path(args.check).stem)
+        pcm = np.round(y * 32768).clip(-32768, 32767).astype(np.int16)
+        name = Path(args.check).stem
+        if args.highpass:
+            from highpass import highpass
+            pcm, name = highpass(pcm)[0], name + "_hp"
+        report(pcm, name)
         return
     port = args.port or find_port()
     if args.monitor:

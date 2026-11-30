@@ -13,6 +13,12 @@
 // The INMP441 sends 24-bit samples, left aligned in a 32-bit slot. We keep the top 16 bits,
 // as the C++ front end expects (firmware/lib/zt_logmel). The level difference to the
 // training data is corrected later with one number, offset_db.
+//
+// Version 2: the audio that is sent goes through the 20 Hz high-pass (firmware/lib/zt_hpf),
+// as it will before the log-mel on the final device. The L line still shows the levels
+// before the filter, plus rms_out, the level of the audio that is sent. At start-up the
+// filter runs on a fixed test signal and prints "I hpf selftest <checksum> <samples>";
+// `python src/highpass.py --board` checks it against Python.
 
 #include <math.h>
 #include <stdio.h>
@@ -25,6 +31,7 @@
 #include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
+#include "zt_hpf.h"
 
 #define PIN_SCK GPIO_NUM_4
 #define PIN_WS GPIO_NUM_5
@@ -39,6 +46,7 @@ typedef struct {
     float rms_db[2];    // AC level of the left and right slot, dB relative to full scale
     int peak[2];        // largest absolute 16-bit sample
     uint32_t zeros[2];  // samples that were exactly 0
+    float rms_out_db;   // level of the audio that is sent (after the high-pass)
     int slot;           // slot that is sent (0 = left, 1 = right)
     uint32_t ovf;       // I2S receive overflows so far (samples lost inside the chip)
     uint32_t drop;      // samples dropped because the console was too slow
@@ -92,6 +100,9 @@ static void reader_task(void *arg) {
     uint32_t zeros[2] = {0, 0};
     uint32_t n = 0;
     int slot = -1;  // chosen after the first second: the slot that carries the signal
+    zt_hpf_t hp;
+    zt_hpf_begin(&hp);
+    double sum2_out = 0;
 
     for (;;) {
         size_t got = 0;
@@ -111,6 +122,8 @@ static void reader_task(void *arg) {
         n += (uint32_t)frames;
 
         if (slot >= 0) {
+            zt_hpf_run(&hp, mono, mono, frames);
+            for (int i = 0; i < frames; ++i) sum2_out += (double)mono[i] * mono[i];
             const size_t bytes = (size_t)frames * sizeof(int16_t);
             if (xStreamBufferSpacesAvailable(audio) < bytes)
                 n_drop += (uint32_t)frames;
@@ -131,6 +144,9 @@ static void reader_task(void *arg) {
                 peak[c] = 0;
                 zeros[c] = 0;
             }
+            lv.rms_out_db = slot < 0 ? -200.0f
+                                     : (float)(10.0 * log10(sum2_out / n / (32768.0 * 32768.0) + 1e-20));
+            sum2_out = 0;
             if (slot < 0) slot = var[1] > var[0] ? 1 : 0;
             lv.slot = slot;
             lv.ovf = n_ovf;
@@ -139,6 +155,29 @@ static void reader_task(void *arg) {
             xQueueSend(levels, &lv, 0);
         }
     }
+}
+
+// The filter on a fixed test signal (same as selftest_signal() in src/highpass.py), in
+// blocks of 256 samples like the microphone audio. Prints a checksum of the output.
+static void hpf_selftest(void) {
+    enum { N = 16000, BLOCK = 256 };
+    static int16_t x[BLOCK];
+    zt_hpf_t hp;
+    zt_hpf_begin(&hp);
+    uint32_t s = 12345, h = 2166136261u;
+    for (int i0 = 0; i0 < N; i0 += BLOCK) {
+        const int m = N - i0 < BLOCK ? N - i0 : BLOCK;
+        for (int k = 0; k < m; ++k) {
+            const int i = i0 + k;
+            s = s * 1664525u + 1013904223u;
+            const int32_t noise = (int16_t)(s >> 16) >> 2;
+            x[k] = (int16_t)(noise + ((i / 4000) % 2 ? 16000 : -16000));
+        }
+        zt_hpf_run(&hp, x, x, m);
+        for (int k = 0; k < m; ++k) h = (h ^ (uint16_t)x[k]) * 16777619u;
+    }
+    printf("I hpf selftest %08lx %d (2nd-order Butterworth high-pass %d Hz)\n", (unsigned long)h, N,
+           ZT_HPF_HZ);
 }
 
 static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -161,8 +200,9 @@ void app_main(void) {
     audio = xStreamBufferCreate(BUFFER_BYTES, LINE_SAMPLES * sizeof(int16_t));
     levels = xQueueCreate(4, sizeof(level_t));
     mic_init();
-    printf("\nI zt mic_test 1: INMP441 SCK=%d WS=%d SD=%d, %d Hz, %d samples per A line\n", PIN_SCK,
-           PIN_WS, PIN_SD, SR, LINE_SAMPLES);
+    printf("\nI zt mic_test 2: INMP441 SCK=%d WS=%d SD=%d, %d Hz, %d samples per A line, high-pass %d Hz\n",
+           PIN_SCK, PIN_WS, PIN_SD, SR, LINE_SAMPLES, ZT_HPF_HZ);
+    hpf_selftest();
     esp_log_level_set("*", ESP_LOG_WARN);  // keep the console for our lines
     xTaskCreatePinnedToCore(reader_task, "mic", 4096, NULL, 10, NULL, 1);
 
@@ -173,8 +213,8 @@ void app_main(void) {
     for (;;) {
         level_t lv;
         while (xQueueReceive(levels, &lv, 0) == pdTRUE) {
-            printf("L slot=%c rms_l=%.1f rms_r=%.1f peak_l=%d peak_r=%d zeros_l=%lu zeros_r=%lu ovf=%lu drop=%lu\n",
-                   lv.slot ? 'R' : 'L', lv.rms_db[0], lv.rms_db[1], lv.peak[0], lv.peak[1],
+            printf("L slot=%c rms_l=%.1f rms_r=%.1f rms_out=%.1f peak_l=%d peak_r=%d zeros_l=%lu zeros_r=%lu ovf=%lu drop=%lu\n",
+                   lv.slot ? 'R' : 'L', lv.rms_db[0], lv.rms_db[1], lv.rms_out_db, lv.peak[0], lv.peak[1],
                    (unsigned long)lv.zeros[0], (unsigned long)lv.zeros[1], (unsigned long)lv.ovf,
                    (unsigned long)lv.drop);
         }
